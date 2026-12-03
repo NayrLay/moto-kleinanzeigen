@@ -18,7 +18,7 @@ class CategoryConfig:
     filter_param: str
 
 
-# 3 категории двухколёсной мототехники на Kleinanzeigen (c305, без квадроциклов)
+# Только мотоциклы (Motorräder — без скутеров, мопедов и квадроциклов)
 CATEGORIES: dict[str, CategoryConfig] = {
     "motorrad": CategoryConfig(
         key="motorrad",
@@ -27,28 +27,14 @@ CATEGORIES: dict[str, CategoryConfig] = {
         path_slug="motorrad",
         filter_param="+motorraeder_roller.type_s:motorrad",
     ),
-    "roller": CategoryConfig(
-        key="roller",
-        title_ru="Скутер / Роллер",
-        emoji="🛵",
-        path_slug="roller",
-        filter_param="+motorraeder_roller.type_s:roller",
-    ),
-    "mofa": CategoryConfig(
-        key="mofa",
-        title_ru="Мопед / Мофа",
-        emoji="🚲",
-        path_slug="mofa",
-        filter_param="+motorraeder_roller.type_s:mofa",
-    ),
 }
 
-# Параметры поиска: 06618 (Naumburg, l2333) + 100 км, до 600 €, частные продавцы
+# Параметры поиска: 06618 (Naumburg, l2333) + 100 км, от 300 до 1500 €, частные продавцы
 POSTAL_CODE: str = os.getenv("KLEINANZEIGEN_PLZ", "06618").strip()
 LOCATION_ID: str = os.getenv("KLEINANZEIGEN_LOCATION_ID", "l2333").strip()
 RADIUS_KM: int = int(os.getenv("KLEINANZEIGEN_RADIUS_KM", "100"))
-MAX_PRICE: int = int(os.getenv("KLEINANZEIGEN_MAX_PRICE", "600"))
-MIN_PRICE: int = int(os.getenv("KLEINANZEIGEN_MIN_PRICE", "0"))
+MIN_PRICE: int = int(os.getenv("KLEINANZEIGEN_MIN_PRICE", "300"))
+MAX_PRICE: int = int(os.getenv("KLEINANZEIGEN_MAX_PRICE", "1500"))
 
 TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "").strip()

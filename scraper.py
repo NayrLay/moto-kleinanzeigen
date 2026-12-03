@@ -46,10 +46,19 @@ WANTED_OR_RENT_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 2. Электросамокаты (E-Scooter / Kickscooter) и инвалидные коляски
+# 2a. Мопеды, мофа, 50-кубовые скутеры/роллеры (проверяем по заголовку + по кубатуре <= 55 ccm)
+MOPED_TITLE_RE = re.compile(
+    r"\b("
+    r"mofa|moped|mokick|motorroller|roller\b|kleinkraftrad|s50|s51|kr51|schwalbe|sr50|spatz|star\s+sr4|"
+    r"25\s*km/?h|45\s*km/?h|49\s*ccm|50\s*ccm|50ccm|49ccm"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# 2b. Электросамокаты (E-Scooter / Kickscooter) и инвалидные коляски (в заголовке или описании)
 KICK_SCOOTER_RE = re.compile(
     r"\b("
-    r"e-scooter|e\s+scooter|escooter|elektroscooter|elektro-scooter|"
+    r"e-scooter|e\s+scooter|escooter|elektroscooter|elektro-scooter|elektroroller|"
     r"tretroller|stehroller|kickscooter|kick-scooter|cityroller|ekfv|"
     r"faltbar(er|es)?|klappbar(er|es)?|faltschloss|"
     r"xiaomi|ninebot|segway|soflow|vmax|iscooter|i-scooter|kukirin|fynzo|"
@@ -64,19 +73,21 @@ KICK_SCOOTER_RE = re.compile(
 HARD_JUNK_RE = re.compile(
     r"\b("
     r"quad|atv|kinderquad|kindermotorrad|kindercross|kinderroller|kindermoped|"
-    r"kinder\s+(quad|atv|cross|motorrad|moped)|für\s+kids|quad\s+für\s+kinder|"
+    r"kinder\s+(quad|atv|cross|motorrad|moped)|für\s+kids|für\s+kinder|"
     r"pocketbike|pocket\s*bike|pocket\s*quad|minibike|mini\s*bike|mini\s*cross|laufrad|"
     r"36\s*v(olt)?|48\s*v(olt)?|([2-9]\d{2}|1[0-9]{3})\s*w\s+abe|"
     r"schlachtfest|wird\s+geschlachtet|in\s+einzelteilen|nur\s+in\s+teilen|nur\s+teile|"
-    r"teileverkauf|ersatzteilspender|plastikteile|verkleidungsteile|motorteile|"
+    r"teileverkauf|ersatzteilspender|teileträger|ersatzteilträger|teilespender|"
+    r"plastikteile|verkleidungsteile|motorteile|ersatzteilpaket|teilepaket|"
     r"kompletträder|komplettrad|radsatz|felgensatz|stahlfelgen|alufelgen|"
-    r"geländereifen|winterreifen|sommerreifen|stollenreifen|quad\s*reifen|atv\s*reifen|"
+    r"geländereifen|winterreifen|sommerreifen|stollenreifen|motorradreifen|"
     r"lacksatz|tankset|tank\s+set|zylinderkit|zylinderkitt|kupplungsfeder|"
     r"endschalldämpfer|auspuffanlage|lenkererhöhung|zündbox|rennzündung|"
     r"hinterachse|vorderachse|kickstarter|schutzblech|kotflügel|rücklichthalterung|"
     r"bremsbeläge|bremsscheibe|bremssattel|kabelbaum|lichtmaschine|federbein|"
     r"wp\s+feder|gabelbrücke|kettensatz|ladegerät|steuergerät|hilfsmotor(en)?|"
-    r"auffahrrampe(n)?|auffahrampen?|quadbox|transportbox|frontbumper|heckbumper|"
+    r"auffahrrampe(n)?|auffahrampen?|hebebühne|montageständer|motorradwippe|"
+    r"quadbox|transportbox|frontbumper|heckbumper|"
     r"heckbügel|nerfbars|spurverbreiterung|schneeschild|seilwinde|mopedanhänger|"
     r"sitzpank|universelle\s+sitzbank|sitzbank\s+für|"
     r"motorradjacke|motorradhose|motorradhelm|integralhelm|crosshelm|lederkombi|motorradstiefel|"
@@ -221,6 +232,8 @@ def _extract_best_image(article: Tag) -> str | None:
 
 def is_junk_listing(title: str, description: str = "") -> bool:
     if WANTED_OR_RENT_RE.search(title):
+        return True
+    if MOPED_TITLE_RE.search(title):
         return True
     if KICK_SCOOTER_RE.search(title) or KICK_SCOOTER_RE.search(description):
         return True
@@ -440,9 +453,20 @@ async def fetch_html(url: str) -> str:
 
 
 HIDDEN_HIGH_PRICE_RE = re.compile(
-    r"(?<!neupreis\s)(?<!rechnung\süber\s)\b([7-9]\d{2}|[1-9]\.?\d{3})\s*(€|euro|eur)\b",
+    r"(?<!neupreis\s)(?<!rechnung\süber\s)\b(1\.[6-9]\d{2}|[2-9]\.?\d{3})\s*(€|euro|eur)\b",
     re.IGNORECASE,
 )
+
+
+def _is_under_55cc(displacement_str: str) -> bool:
+    m = PRICE_DIGITS_RE.search(displacement_str)
+    if not m:
+        return False
+    try:
+        cc = int(m.group(1).replace(".", ""))
+        return 0 < cc <= 55
+    except ValueError:
+        return False
 
 
 async def fetch_category_listings(category_key: str, *, page: int = 1) -> list[Listing]:
@@ -452,13 +476,14 @@ async def fetch_category_listings(category_key: str, *, page: int = 1) -> list[L
 
 
 async def enrich_listing_details(item: Listing) -> Listing | None:
-    """Подгружает характеристики со страницы объявления; возвращает None, если в полном описании обнаружился спам/разборка."""
+    """Подгружает характеристики со страницы объявления; возвращает None, если обнаружен мопед <=50cc или запчасти."""
     try:
         detail_html = await fetch_html(item.url)
         parse_detail_html(detail_html, item)
         if is_junk_listing(item.title, item.full_description):
             return None
-        # Если стоит символическая цена (1€ VB или чистый VB), но в тексте просят > 650 € — пропускаем
+        if item.displacement and _is_under_55cc(item.displacement):
+            return None
         if (item.price_eur is None or item.price_eur <= 15) and HIDDEN_HIGH_PRICE_RE.search(
             item.full_description
         ):
