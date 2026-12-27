@@ -23,8 +23,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 125
     steps:
-      - name: Checkout repository
+      - name: Checkout latest main (prevents duplicate sends from stale commit)
         uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -41,7 +44,7 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python bot.py --duration 7000 --interval 60
 
-      - name: Persist seen state
+      - name: Final persist seen state
         if: always()
         run: |
           git config user.name "github-actions[bot]"
@@ -49,6 +52,6 @@ jobs:
           git add seen_ads.json seen_prices.json 2>/dev/null || true
           if ! git diff --staged --quiet; then
             git commit -m "chore: update seen_ads [skip ci]"
-            git pull --rebase origin "${GITHUB_REF_NAME}"
-            git push
+            git pull --rebase -X theirs origin main || true
+            git push origin HEAD:main || true
           fi

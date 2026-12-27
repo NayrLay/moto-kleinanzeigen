@@ -5,6 +5,8 @@ import asyncio
 import html
 import json
 import logging
+import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -64,6 +66,65 @@ def load_seen_prices(path: Path) -> dict[str, int]:
 def save_seen_prices(path: Path, prices: dict[str, int], keep_ids: set[str]) -> None:
     trimmed = {k: v for k, v in prices.items() if k in keep_ids}
     path.write_text(json.dumps(trimmed, indent=2), encoding="utf-8")
+
+
+def sync_state_to_git() -> None:
+    """На GitHub Actions сразу пушит seen_ads.json/seen_prices.json, чтобы ни одна следующая смена не могла продублировать объявления."""
+    if os.getenv("GITHUB_ACTIONS") != "true":
+        return
+    try:
+        subprocess.run(
+            ["git", "config", "user.name", "github-actions[bot]"],
+            check=False,
+            capture_output=True,
+        )
+        subprocess.run(
+            [
+                "git",
+                "config",
+                "user.email",
+                "41898282+github-actions[bot]@users.noreply.github.com",
+            ],
+            check=False,
+            capture_output=True,
+        )
+        # Подтягиваем свежие ID с origin/main и объединяем (union), чтобы никогда не потерять чужой коммит
+        subprocess.run(["git", "fetch", "origin", "main"], check=False, capture_output=True)
+        res = subprocess.run(
+            ["git", "show", "origin/main:seen_ads.json"],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                remote_ids = json.loads(res.stdout)
+                if isinstance(remote_ids, list):
+                    local_ids, _ = load_seen_ids(SEEN_ADS_FILE)
+                    merged = list(dict.fromkeys([*(str(x) for x in remote_ids), *local_ids]))[-MAX_STORED_IDS:]
+                    save_seen_ids(SEEN_ADS_FILE, merged)
+            except Exception:
+                pass
+
+        subprocess.run(
+            ["git", "add", str(SEEN_ADS_FILE.name), str(SEEN_PRICES_FILE.name)],
+            check=False,
+            capture_output=True,
+        )
+        diff = subprocess.run(["git", "diff", "--staged", "--quiet"])
+        if diff.returncode != 0:
+            subprocess.run(
+                ["git", "commit", "-m", "chore: update seen_ads [skip ci]"],
+                check=False,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "pull", "--rebase", "-X", "theirs", "origin", "main"],
+                check=False,
+                capture_output=True,
+            )
+            subprocess.run(["git", "push", "origin", "HEAD:main"], check=False, capture_output=True)
+    except Exception as exc:
+        logger.warning("Не удалось синхронизировать состояние с GitHub: %s", exc)
 
 
 def format_notification(item: Listing) -> str:
@@ -274,6 +335,8 @@ async def run_check_cycle() -> int:
 
     save_seen_ids(SEEN_ADS_FILE, all_ids)
     save_seen_prices(SEEN_PRICES_FILE, seen_prices, keep_set)
+    if sent > 0:
+        sync_state_to_git()
     logger.info("Отправлено новых/сниженных объявлений: %d", sent)
     return sent
 

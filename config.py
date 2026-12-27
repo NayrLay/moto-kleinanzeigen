@@ -29,10 +29,10 @@ CATEGORIES: dict[str, CategoryConfig] = {
     ),
 }
 
-# Параметры поиска: 06618 (Naumburg, l2333) + 100 км, от 150 до 1500 € + VB, частные продавцы
+# Параметры поиска: 06618 (Naumburg, l2333) + 150 км, от 150 до 1500 € + VB, частные продавцы
 POSTAL_CODE: str = os.getenv("KLEINANZEIGEN_PLZ", "06618").strip()
 LOCATION_ID: str = os.getenv("KLEINANZEIGEN_LOCATION_ID", "l2333").strip()
-RADIUS_KM: int = int(os.getenv("KLEINANZEIGEN_RADIUS_KM", "100"))
+RADIUS_KM: int = int(os.getenv("KLEINANZEIGEN_RADIUS_KM", "150"))
 MIN_PRICE: int = int(os.getenv("KLEINANZEIGEN_MIN_PRICE", "150"))
 MAX_PRICE: int = int(os.getenv("KLEINANZEIGEN_MAX_PRICE", "1500"))
 PAGES_PER_CHECK: int = int(os.getenv("KLEINANZEIGEN_PAGES", "2"))
