@@ -6,14 +6,17 @@ import html
 import json
 import logging
 import sys
+import time
 from pathlib import Path
 import httpx
 
 from config import (
     CATEGORIES,
     CHECK_INTERVAL_SECONDS,
+    PAGES_PER_CHECK,
     POSTAL_CODE,
     SEEN_ADS_FILE,
+    SEEN_PRICES_FILE,
     TELEGRAM_BOT_TOKEN,
     TELEGRAM_CHAT_ID,
 )
@@ -26,6 +29,7 @@ logging.basicConfig(
 logger = logging.getLogger("moto_notifier")
 
 MAX_STORED_IDS = 4000
+PRICE_DROP_MIN_EUR = 100
 
 
 def load_seen_ids(path: Path) -> tuple[list[str], bool]:
@@ -45,12 +49,36 @@ def save_seen_ids(path: Path, ordered_ids: list[str]) -> None:
     path.write_text(json.dumps(unique, indent=2), encoding="utf-8")
 
 
+def load_seen_prices(path: Path) -> dict[str, int]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): int(v) for k, v in data.items() if isinstance(v, (int, float))}
+    except Exception as exc:
+        logger.warning("Could not read %s: %s", path, exc)
+    return {}
+
+
+def save_seen_prices(path: Path, prices: dict[str, int], keep_ids: set[str]) -> None:
+    trimmed = {k: v for k, v in prices.items() if k in keep_ids}
+    path.write_text(json.dumps(trimmed, indent=2), encoding="utf-8")
+
+
 def format_notification(item: Listing) -> str:
     lines: list[str] = []
 
-    if item.is_hot_deal:
-        reasons_str = ", ".join(item.hot_reasons)
-        lines.append(f"🔥 <b>ЖИВОЙ ВАРИАНТ ({html.escape(reasons_str)})</b>")
+    if item.old_price_eur is not None and item.price_eur is not None:
+        lines.append(
+            f"📉 <b>ЦЕНА СНИЖЕНА: {item.old_price_eur} € → {item.price_eur} €</b>"
+        )
+
+    if item.is_resale_gem:
+        reasons_str = ", ".join(item.resale_reasons)
+        lines.append(
+            f"🔥 <b>ВЫГОДНО ПОД ПЕРЕПРОДАЖУ ({html.escape(reasons_str)})</b>"
+        )
 
     lines.append(
         f"{item.category_emoji} <b>{html.escape(item.category_title_ru)}</b> — "
@@ -58,7 +86,6 @@ def format_notification(item: Listing) -> str:
     )
     lines.append(f"<b>{html.escape(item.title)}</b>")
 
-    # Строка характеристик со страницы объявления
     spec_parts: list[str] = []
     if item.year:
         spec_parts.append(f"📅 {html.escape(item.year)}")
@@ -167,28 +194,49 @@ async def send_telegram_alert(
 async def run_check_cycle() -> int:
     seen_list, is_first_run = load_seen_ids(SEEN_ADS_FILE)
     seen_set = set(seen_list)
+    seen_prices = load_seen_prices(SEEN_PRICES_FILE)
 
     candidates: list[Listing] = []
     fetched_ids: list[str] = []
+    batch_seen: set[str] = set()
 
     for cat_key in CATEGORIES:
-        try:
-            items = await fetch_category_listings(cat_key)
-        except Exception as exc:
-            logger.warning("Ошибка загрузки категории %s: %s", cat_key, exc)
-            continue
+        for page in range(1, PAGES_PER_CHECK + 1):
+            try:
+                items = await fetch_category_listings(cat_key, page=page)
+            except Exception as exc:
+                logger.warning("Ошибка загрузки %s стр.%d: %s", cat_key, page, exc)
+                break
 
-        for it in items:
-            fetched_ids.append(it.ad_id)
-            if it.ad_id not in seen_set:
-                seen_set.add(it.ad_id)
-                candidates.append(it)
+            if not items:
+                break
 
-        await asyncio.sleep(0.8)
+            for it in items:
+                if it.ad_id in batch_seen:
+                    continue
+                batch_seen.add(it.ad_id)
+                fetched_ids.append(it.ad_id)
+
+                if it.ad_id not in seen_set:
+                    seen_set.add(it.ad_id)
+                    candidates.append(it)
+                elif it.price_eur is not None and it.price_eur >= 150:
+                    prev_price = seen_prices.get(it.ad_id)
+                    if prev_price is not None and (prev_price - it.price_eur) >= PRICE_DROP_MIN_EUR:
+                        it.old_price_eur = prev_price
+                        candidates.append(it)
+
+                if it.price_eur is not None and it.price_eur > 0:
+                    seen_prices[it.ad_id] = it.price_eur
+
+            await asyncio.sleep(0.4)
 
     if not fetched_ids:
         logger.warning("Не получено ни одного объявления (проверьте соединение).")
         return 0
+
+    all_ids = list(dict.fromkeys([*seen_list, *fetched_ids]))[-MAX_STORED_IDS:]
+    keep_set = set(all_ids)
 
     async with httpx.AsyncClient(timeout=20.0) as tg_client:
         chat_id = await resolve_chat_id(tg_client)
@@ -201,7 +249,8 @@ async def run_check_cycle() -> int:
                     await send_telegram_alert(tg_client, chat_id, enriched)
                     sent_preview = 1
                     break
-            save_seen_ids(SEEN_ADS_FILE, [*seen_list, *fetched_ids])
+            save_seen_ids(SEEN_ADS_FILE, all_ids)
+            save_seen_prices(SEEN_PRICES_FILE, seen_prices, keep_set)
             logger.info(
                 "База инициализирована (%d объявлений запомнено, отправлено %d тестовое).",
                 len(fetched_ids),
@@ -210,26 +259,26 @@ async def run_check_cycle() -> int:
             return sent_preview
 
         if not candidates:
+            save_seen_prices(SEEN_PRICES_FILE, seen_prices, keep_set)
             logger.info("Новых объявлений нет.")
             return 0
 
-        # Подгружаем полные характеристики для новых объявлений и фильтруем разборки
         sent = 0
-        for it in reversed(candidates[:15]):
+        for it in reversed(candidates[:20]):
             enriched = await enrich_listing_details(it)
             if enriched is None:
                 continue
             await send_telegram_alert(tg_client, chat_id, enriched)
             sent += 1
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.45)
 
-    save_seen_ids(SEEN_ADS_FILE, [*seen_list, *fetched_ids])
-    logger.info("Отправлено новых объявлений: %d", sent)
+    save_seen_ids(SEEN_ADS_FILE, all_ids)
+    save_seen_prices(SEEN_PRICES_FILE, seen_prices, keep_set)
+    logger.info("Отправлено новых/сниженных объявлений: %d", sent)
     return sent
 
 
 async def run_test_preview() -> None:
-    """Принудительно отправляет по 1 свежему объявлению из каждой категории с полными характеристиками."""
     async with httpx.AsyncClient(timeout=20.0) as tg_client:
         chat_id = await resolve_chat_id(tg_client)
         sent = 0
@@ -246,8 +295,8 @@ async def run_test_preview() -> None:
 
 
 async def run_send_existing_hot(pages_per_category: int = 5) -> None:
-    """Сканирует уже существующие объявления по категориям и отправляет все варианты с пометкой 🔥."""
     seen_list, _ = load_seen_ids(SEEN_ADS_FILE)
+    seen_prices = load_seen_prices(SEEN_PRICES_FILE)
     all_candidates: list[Listing] = []
     seen_batch: set[str] = set()
 
@@ -264,6 +313,8 @@ async def run_send_existing_hot(pages_per_category: int = 5) -> None:
                 if it.ad_id not in seen_batch:
                     seen_batch.add(it.ad_id)
                     all_candidates.append(it)
+                    if it.price_eur is not None and it.price_eur > 0:
+                        seen_prices[it.ad_id] = it.price_eur
             await asyncio.sleep(0.4)
 
     logger.info("Найдено %d кандидатов, проверяю характеристики на 🔥...", len(all_candidates))
@@ -277,20 +328,22 @@ async def run_send_existing_hot(pages_per_category: int = 5) -> None:
             return res
 
     enriched_all = await asyncio.gather(*(_check(c) for c in all_candidates))
-    hot_items = [it for it in enriched_all if it is not None and it.is_hot_deal]
+    valid_items = [it for it in enriched_all if it is not None]
 
-    logger.info("Найдено живых вариантов с 🔥: %d. Отправляю в Telegram...", len(hot_items))
+    logger.info("Найдено мотоциклов: %d. Отправляю в Telegram...", len(valid_items))
 
     async with httpx.AsyncClient(timeout=25.0) as tg_client:
         chat_id = await resolve_chat_id(tg_client)
         sent = 0
-        for it in hot_items:
+        for it in valid_items[:30]:
             await send_telegram_alert(tg_client, chat_id, it)
             sent += 1
             await asyncio.sleep(0.8)
 
-    save_seen_ids(SEEN_ADS_FILE, [*seen_list, *(c.ad_id for c in all_candidates)])
-    logger.info("Готово! Отправлено объявлений с 🔥: %d", sent)
+    all_ids = list(dict.fromkeys([*seen_list, *(c.ad_id for c in all_candidates)]))[-MAX_STORED_IDS:]
+    save_seen_ids(SEEN_ADS_FILE, all_ids)
+    save_seen_prices(SEEN_PRICES_FILE, seen_prices, set(all_ids))
+    logger.info("Готово! Отправлено мотоциклов: %d", sent)
 
 
 async def main() -> None:
@@ -298,12 +351,24 @@ async def main() -> None:
     parser.add_argument(
         "--once",
         action="store_true",
-        help="Проверить один раз и завершиться (для GitHub Actions)",
+        help="Проверить один раз и завершиться",
+    )
+    parser.add_argument(
+        "--duration",
+        type=int,
+        default=0,
+        help="Работать N секунд подряд, проверяя каждые --interval сек (для быстрого мониторинга в GitHub Actions)",
+    )
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=CHECK_INTERVAL_SECONDS,
+        help="Пауза между проверками в секундах (по умолчанию 45)",
     )
     parser.add_argument(
         "--test",
         action="store_true",
-        help="Прислать по 1 свежему объявлению из каждой категории для проверки",
+        help="Прислать 1 свежее объявление для проверки",
     )
     parser.add_argument(
         "--send-hot",
@@ -328,15 +393,35 @@ async def main() -> None:
         await run_check_cycle()
         return
 
+    if args.duration > 0:
+        deadline = time.monotonic() + args.duration
+        cycle = 0
+        logger.info(
+            "Быстрый мониторинг на %d сек (проверка каждые %d сек)...",
+            args.duration,
+            args.interval,
+        )
+        while True:
+            cycle += 1
+            try:
+                await run_check_cycle()
+            except Exception as exc:
+                logger.exception("Ошибка в цикле #%d: %s", cycle, exc)
+            remaining = deadline - time.monotonic()
+            if remaining <= 10:
+                break
+            await asyncio.sleep(min(args.interval, remaining))
+        return
+
     logger.info(
-        "Запущен непрерывный мониторинг (интервал %d сек)...", CHECK_INTERVAL_SECONDS
+        "Запущен непрерывный мониторинг (интервал %d сек)...", args.interval
     )
     while True:
         try:
             await run_check_cycle()
         except Exception as exc:
             logger.exception("Ошибка в цикле проверки: %s", exc)
-        await asyncio.sleep(CHECK_INTERVAL_SECONDS)
+        await asyncio.sleep(args.interval)
 
 
 if __name__ == "__main__":
