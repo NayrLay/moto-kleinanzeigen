@@ -1,10 +1,15 @@
 name: Kleinanzeigen Moto Notifier
 
 on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "seen_ads.json"
+      - "seen_prices.json"
   schedule:
-    # Запускается каждые 5 минут; внутри каждого запуска бот проверяет Kleinanzeigen каждые 45 секунд!
-    - cron: "*/5 * * * *"
-  workflow_dispatch: # Кнопка ручного запуска для проверки
+    # Каждый час в :13 (не в пик :00, поэтому GitHub запускает гораздо стабильнее, чем */5)
+    - cron: "13 * * * *"
+  workflow_dispatch: # Кнопка ручного запуска
 
 permissions:
   contents: write
@@ -16,7 +21,7 @@ concurrency:
 jobs:
   check-ads:
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 125
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -30,11 +35,11 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Fast monitor Kleinanzeigen (every 45s for 4.5 min)
+      - name: Continuous 2-hour monitor (checks every 60s)
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python bot.py --duration 270 --interval 45
+        run: python bot.py --duration 7000 --interval 60
 
       - name: Persist seen state
         if: always()
