@@ -68,7 +68,7 @@ NON_MOTO_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 3. Электросамокаты, квадроциклы, детские игрушки и разборка (можно безопасно проверять и в заголовке, и в описании!)
+# 3. Электросамокаты, квадроциклы, детские игрушки и разборка (безопасно проверять и в заголовке, и в описании)
 DESC_SAFE_JUNK_RE = re.compile(
     r"\b("
     r"e-scooter|e\s+scooter|escooter|elektroscooter|elektro-scooter|elektroroller|"
@@ -77,11 +77,35 @@ DESC_SAFE_JUNK_RE = re.compile(
     r"streetbooster|egret|io\s*hawk|evercross|navee|epf-1|epf-2|epowerfun|"
     r"seniorenmobil|seniorenroller|krankenfahrstuhl|"
     r"kinderquad|kindermotorrad|kindercross|kinderroller|kindermoped|"
-    r"kinder\s+(quad|atv|cross|motorrad|moped)|quad\s+für\s+kids|quad\s+für\s+kinder|"
+    r"kinder\s+(quad|atv|cross|motorrad|moped)|motorrad\s+kinder|"
+    r"für\s+kinder|für\s+kids|ab\s+[3-9]\s+jahren|malagut{1,2}i\s+grizzly|pw\s*50|crf\s*50|sx\s*50|"
     r"pocketbike|pocket\s*bike|pocket\s*quad|minibike|mini\s*bike|mini\s*cross|laufrad|"
     r"36\s*v(olt)?|48\s*v(olt)?|([2-9]\d{2}|1[0-9]{3})\s*w\s+abe|"
     r"schlachtfest|wird\s+geschlachtet|nur\s+in\s+einzelteilen|verkaufe\s+nur\s+teile|"
     r"kein\s+komplettes\s+motorrad"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# 3b. Описание начинается прямо с названия запчасти или состоит из 2-5 слов о запчасти (напр. "Endschaldämpfer Sherco")
+DESC_STARTS_WITH_PART_RE = re.compile(
+    r"^\s*(verkaufe\s+|biete\s+(hier\s+)?)?(einen?\s+|meinen?\s+|original(en?)?\s+|gebrauchten?\s+|neuen?\s+)?("
+    r"endschal{1,2}dämpfer|auspuff(anlage)?|krümmer|endtopf|schalldämpfer|"
+    r"kompletträder|radsatz|felgen(satz)?|reifen|sitzbank|komfortsitzbank|"
+    r"vergaser|kabelbaum|lichtmaschine|federbein|telegabel|gabelbrücke|"
+    r"verkleidung|windschild|scheinwerfer|rücklicht|tacho(meter)?|koffer(satz)?|"
+    r"motorblock|rumpfmotor|rahmen|benzintank|tankset|lacksatz|handbuch|werkstatthandbuch|"
+    r"motorradhelm|motorradjacke|lederkombi|bremsbeläge|bremsscheibe|bremssattel"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# 3c. Коллекционные аукционы за "1 € VB" / "VB" без цены ("Kein Notverkauf", "aus meiner Sammlung", "macht mir ein Angebot")
+COLLECTOR_AUCTION_RE = re.compile(
+    r"\b("
+    r"kein\s+notverkauf|aus\s+meiner\s+sammlung|sammlungsauflösung|höchstgebot|"
+    r"unverschämte|macht\s+mir\s+(einfach\s+)?(ein\s+)?(realistisches\s+)?angebot|"
+    r"realistische\s+angebote|gegen\s+gebot"
     r")\b",
     re.IGNORECASE,
 )
@@ -97,10 +121,10 @@ FIXABLE_BIKE_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# 4a. Безусловные запчасти/экипировка/книги в заголовке (даже если есть слова выше)
+# 4a. Безусловные запчасти/экипировка/книги/детское в заголовке (даже если есть слова выше)
 STRICT_TITLE_PARTS_RE = re.compile(
     r"\b("
-    r"quad|atv|ersatzteile?|einzelteile|teileverkauf|teilepaket|ersatzteilpaket|"
+    r"quad|atv|kinder|kids|ersatzteile?|einzelteile|teileverkauf|teilepaket|ersatzteilpaket|"
     r"plastikteile|verkleidungsteile|motorteile|"
     r"kompletträder|komplettrad|radsatz|felgensatz|stahlfelgen|alufelgen|"
     r"lacksatz|tankset|tank\s+set|zylinderkit|zylinderkitt|kupplungsfeder|"
@@ -279,6 +303,8 @@ def is_junk_listing(title: str, description: str = "") -> bool:
     if SOFT_TITLE_PARTS_RE.search(title) and not FIXABLE_BIKE_TITLE_RE.search(title):
         return True
     if DESC_SAFE_JUNK_RE.search(title) or DESC_SAFE_JUNK_RE.search(description):
+        return True
+    if description and DESC_STARTS_WITH_PART_RE.search(description):
         return True
     return False
 
@@ -568,10 +594,11 @@ async def enrich_listing_details(item: Listing) -> Listing | None:
             return None
         if item.displacement and _is_under_110cc(item.displacement):
             return None
-        if (
-            item.price_eur is None or item.price_eur <= 15
-        ) and HIDDEN_HIGH_PRICE_RE.search(item.full_description):
-            return None
+        if item.price_eur is None or item.price_eur <= 15:
+            if HIDDEN_HIGH_PRICE_RE.search(item.full_description):
+                return None
+            if COLLECTOR_AUCTION_RE.search(item.full_description):
+                return None
     except Exception as exc:
         logger.warning("Не удалось подгрузить детали %s: %s", item.ad_id, exc)
         evaluate_resale_deal(item)
